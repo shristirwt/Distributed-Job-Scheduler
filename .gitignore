@@ -1,6 +1,42 @@
+# Virtual environments
 venv/
+.venv/
+env/
+
+# Python cache and compiled files
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+
+# Environment variables and secrets
 .env
-.idea/
+.env.*
+!.env.example
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Code analysis cache
+.mypy_cache/
+.ruff_cache/
+
+# IDE and editor settings
 .vscode/
+.idea/
+
+# Log files
+*.log
+logs/
+
+# Build and distribution files
+build/
+dist/
+*.egg-info/
+
+# Operating system files
+.DS_Store
+Thumbs.db

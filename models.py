@@ -1,4 +1,4 @@
-from sqlalchemy import DateTime, Boolean, Integer, Column, String
+from sqlalchemy import DateTime, Boolean, Integer, Column, String, ForeignKey, func
 from database import base
 
 class Job(base):
@@ -15,9 +15,54 @@ class Job(base):
     
 class JobExecution(base):
     __tablename__ = "job_execution"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    job_id = Column(
+        Integer,
+        ForeignKey(
+            "jobs.id",
+            ondelete="CASCADE",
+            name="fk_job_execution_job_id"
+        ),
+        nullable=False,
+        index=True
+    )
     
-    id = Column(Integer, primary_key=True, index = True)
-    job_id = Column(Integer, nullable=False)
+    worker_id = Column(String(160), nullable=True)
+
     started_at = Column(DateTime, nullable=False)
     finished_at = Column(DateTime)
     status = Column(String(20), default="RUNNING")
+
+
+
+class Worker(base):
+    __tablename__ = "workers"
+
+    worker_id = Column(
+        String(160),
+        primary_key=True
+    )
+
+    hostname = Column(String(255), nullable=False)
+
+    pid = Column(Integer, nullable=False)
+
+    started_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+    last_heartbeat = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+    status = Column(
+        String(20),
+        default="ONLINE",
+        nullable=False
+    )

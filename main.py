@@ -1,45 +1,29 @@
 from fastapi import FastAPI, Depends, HTTPException, status
 from contextlib import asynccontextmanager
 from pydantic import BaseModel, model_validator
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import text
-from database import SessionLocal
-from models import Job as JobModel, JobExecution
-from scheduler import start_scheduler, scheduler_stop_event
+from sqlalchemy import text, func
+from database import SessionLocal, init_db
+from models import Job as JobModel, JobExecution, Worker
 from tasks import JOB_FUNCTIONS
-import threading
 import logging
+from config import WORKER_TIMEOUT
 
 
 logger = logging.getLogger("main")
 
-scheduler_thread = None 
-
 @asynccontextmanager
-async def lifespan(app:FastAPI):
-    
-    global scheduler_thread
-    
-    scheduler_stop_event.clear()
-    
-    scheduler_thread = threading.Thread(
-        target= start_scheduler,
-        daemon=True
-    )
-    
-    scheduler_thread.start()
-    
-    logger.info("Application started.")
-    
+async def lifespan(app: FastAPI):
+
+    init_db()
+
+    logger.info("Database initialized successfully.")
+    logger.info("API server started.")
+
     yield
-    
-    logger.info("Stopping scheduler")
-    scheduler_stop_event.set()
-    scheduler_thread.join()
-    
-    logger.info("Application stopped.")
-    
+
+    logger.info("API server stopped.")    
 
 app = FastAPI(lifespan=lifespan)
 
@@ -50,42 +34,111 @@ def get_db():
         yield db
     finally:
         db.close()
+        
+        
+def get_worker_status(worker, current_time):
+
+    if worker.status == "STOPPED":
+        return "STOPPED"
+
+    timeout_time = current_time - timedelta(
+        seconds=WORKER_TIMEOUT
+    )
+
+    if worker.last_heartbeat < timeout_time:
+        return "OFFLINE"
+
+    return "ONLINE"
+
+
+def get_worker_snapshot(db: Session):
+
+    current_time = db.query(func.now()).scalar()
+
+    workers = db.query(Worker).order_by(
+        Worker.started_at.desc()
+    ).all()
+
+    worker_list = []
+
+    for worker in workers:
+
+        worker_list.append({
+            "worker_id": worker.worker_id,
+            "hostname": worker.hostname,
+            "pid": worker.pid,
+            "started_at": worker.started_at,
+            "last_heartbeat": worker.last_heartbeat,
+            "status": get_worker_status(
+                worker,
+                current_time
+            )
+        })
+
+    return worker_list
+        
+        
+def get_job_for_update(db: Session, job_id: int):
+
+    job = db.query(JobModel).filter(
+        JobModel.id == job_id
+    ).with_for_update().first()
+
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job not found"
+        )
+
+    return job
     
 
 @app.get("/scheduler/status")
-async def scheduler_status():
-    
-    if scheduler_thread is not None and scheduler_thread.is_alive():
-        return {
-            "scheduler": "running"
-        }
-    
+def scheduler_status(db: Session = Depends(get_db)):
+
+    workers = get_worker_snapshot(db)
+
+    active_workers = sum(
+        w["status"] == "ONLINE" for w in workers
+    )
+
     return {
-        "scheduler": "stopped"
+        "scheduler": (
+            "running" if active_workers > 0
+            else "no_online_workers"
+        ),
+        "mode": "external",
+        "active_workers": active_workers
     }
     
 
 @app.get("/health")
-async def health(db: Session = Depends(get_db)):
-    
+def health(db: Session = Depends(get_db)):
+
     try:
         db.execute(text("SELECT 1"))
-        database_status = "running"
+
+        workers = get_worker_snapshot(db)
+
+        active_workers = sum(
+            w["status"] == "ONLINE" for w in workers
+        )
+
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database unavailable"
         )
 
-    scheduler_running = (
-        scheduler_thread is not None
-        and scheduler_thread.is_alive()
-    )
-
     return {
         "application": "running",
-        "scheduler": "running" if scheduler_running else "stopped",
-        "database": database_status
+        "database": "running",
+        "scheduler": (
+            "running" if active_workers > 0
+            else "no_online_workers"
+        ),
+        "scheduler_mode": "external",
+        "active_workers": active_workers
     }
     
     
@@ -255,10 +308,13 @@ async def get_job_by_id(job_id: int, db: Session = Depends(get_db)):
 @app.delete("/jobs/{job_id}")
 async def delete_job_by_id(job_id: int, db: Session = Depends(get_db)):
     
-    job = db.query(JobModel).filter(JobModel.id == job_id).first()
-    
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_job_for_update(db, job_id)
+
+    if job.status == "RUNNING":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete a running job"
+        )
     
     db.delete(job)
     db.commit()
@@ -287,10 +343,13 @@ async def update_job(job_id: int, job_data: JobUpdate, db: Session = Depends(get
             detail=f"Unknown job: {job_data.name}"
         )
     
-    job = db.query(JobModel).filter(JobModel.id == job_id).first()
-    
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_job_for_update(db, job_id)
+
+    if job.status == "RUNNING":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot update a running job"
+        )
     
     job.name = job_data.name
     job.run_at = job_data.run_at
@@ -336,11 +395,12 @@ async def get_job_executions(job_id: int, db: Session=Depends(get_db)):
         "job_id": job_id,
         "executions": [
             {
-                "id": execution.id,
-                "started_at": execution.started_at,
-                "finished_at": execution.finished_at,
-                "status": execution.status
-            }
+            "id": execution.id,
+            "worker_id": execution.worker_id,
+            "started_at": execution.started_at,
+            "finished_at": execution.finished_at,
+            "status": execution.status
+        }
             for execution in executions
         ]
     }
@@ -349,10 +409,7 @@ async def get_job_executions(job_id: int, db: Session=Depends(get_db)):
 @app.put("/jobs/{job_id}/pause")
 async def pause_job(job_id: int, db:Session = Depends(get_db)):
     
-    job = db.query(JobModel).filter(JobModel.id == job_id).first()
-    
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_job_for_update(db, job_id)
     
     if job.status != "SCHEDULED":
         raise HTTPException(status_code=400, detail="Only scheduled jobs can be paused")
@@ -379,10 +436,7 @@ async def pause_job(job_id: int, db:Session = Depends(get_db)):
 @app.put("/jobs/{job_id}/resume")
 async def resume_job(job_id: int, db: Session=Depends(get_db)):
     
-    job = db.query(JobModel).filter(JobModel.id == job_id).first()
-    
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job = get_job_for_update(db, job_id)
     
     if job.status != "PAUSED":
         raise HTTPException(status_code=400, detail="Only paused jobs can be resumed")
@@ -403,4 +457,28 @@ async def resume_job(job_id: int, db: Session=Depends(get_db)):
             "max_retries": job.max_retries,
             "retry_count": job.retry_count
         }
+    }
+    
+    
+@app.get("/workers")
+def get_workers(db: Session = Depends(get_db)):
+
+    workers = get_worker_snapshot(db)
+
+    return {
+        "total_workers": len(workers),
+
+        "online_workers": sum(
+            w["status"] == "ONLINE" for w in workers
+        ),
+
+        "offline_workers": sum(
+            w["status"] == "OFFLINE" for w in workers
+        ),
+
+        "stopped_workers": sum(
+            w["status"] == "STOPPED" for w in workers
+        ),
+
+        "workers": workers
     }
