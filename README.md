@@ -2,7 +2,7 @@
 
 A distributed backend job scheduling system built using **FastAPI, PostgreSQL, and SQLAlchemy** that allows users to schedule, execute, manage, and monitor jobs across multiple independent worker processes.
 
-The system uses PostgreSQL for persistent job storage, worker coordination, concurrency control, execution tracking, and worker heartbeat monitoring.
+The system uses PostgreSQL for persistent job storage, worker coordination, concurrency control, execution tracking, and worker heartbeat monitoring. It also supports automatic recovery of eligible abandoned jobs, execution-level ownership safeguards, process-isolated task timeouts, and UTC-based scheduling.
 
 ## Features
 
@@ -15,6 +15,7 @@ The system uses PostgreSQL for persistent job storage, worker coordination, conc
 - Configurable recurring execution intervals
 - Paginated job listing
 - Job input validation
+- Timezone-aware scheduling with UTC timestamps
 
 ### Distributed Job Execution
 
@@ -35,6 +36,10 @@ The system uses PostgreSQL for persistent job storage, worker coordination, conc
 - Graceful worker shutdown
 - Automatic database schema initialization
 - Foreign key constraints and cascading deletion
+- Automatic detection and recovery of eligible abandoned jobs
+- Execution ownership tokens to reject stale updates
+- Configurable task execution timeouts using child processes
+- Retry-aware handling of failed, timed-out, and interrupted executions
 
 ### Monitoring
 
@@ -43,6 +48,7 @@ The system uses PostgreSQL for persistent job storage, worker coordination, conc
 - Periodic worker heartbeats
 - Online, offline, and stopped worker detection
 - Scheduler status monitoring
+- Abandoned job monitoring and execution attempt tracking
 - Application and database health checks
 
 ### API
@@ -62,32 +68,36 @@ The system uses PostgreSQL for persistent job storage, worker coordination, conc
 | Pydantic | Request validation |
 | Uvicorn | ASGI server |
 | Python Threading | Worker heartbeat management |
+| Python Subprocess | Task process isolation and timeout enforcement |
 | Git & GitHub | Version control |
 
 ## System Architecture
 
 ```text
-                     Client
-                       |
-                       v
-                FastAPI REST API
-                       |
-                       v
-                   PostgreSQL
-                       |
-          +------------+------------+
-          |            |            |
-          v            v            v
-       Worker A     Worker B     Worker C
-          |            |            |
-          v            v            v
-      Execute Job  Execute Job  Execute Job
-          |            |            |
-          +------------+------------+
-                       |
-                       v
-               Execution History
+                          Client
+                            |
+                            v
+                    FastAPI REST API
+                            |
+                            v
+                 +----------------------+
+                 |      PostgreSQL      |
+                 | Jobs                 |
+                 | Execution History    |
+                 | Worker Heartbeats    |
+                 +----------------------+
+                    ^        ^        ^
+                    |        |        |
+                 Worker A Worker B Worker C
+                    |        |        |
+                    v        v        v
+                  Child    Child    Child
+                  Task     Task     Task
 ```
+
+Each worker coordinates job claims, execution results, heartbeats,
+and recovery through PostgreSQL. Each task runs in its own child
+process with a configurable timeout.
 
 The API server and workers run as independent processes.
 
@@ -119,7 +129,9 @@ Each worker has a unique identifier generated using the machine
 hostname, process ID, and UUID.
 
 Multiple workers can run independently and safely claim different
-scheduled jobs from the shared database.
+scheduled jobs from the shared database. Each worker currently
+executes one task at a time; multiple workers provide concurrency
+across the system.
 
 ### Task Registry
 
@@ -133,6 +145,9 @@ Currently available demonstration tasks include:
 - `backup_database`
 
 These tasks currently demonstrate execution through logging.
+The scheduler launches `task_runner.py` in a child process, which
+looks up the requested function in the task registry and executes
+it. The scheduler handles exit codes, timeouts, and retries.
 
 ### Execution Tracking
 
@@ -162,12 +177,13 @@ Stores scheduled job configurations and current job states.
 |--------|-------------|
 | id | Unique job identifier |
 | name | Name of the task |
-| run_at | Scheduled execution time |
+| run_at | Timezone-aware scheduled execution time, read in UTC |
 | recurring | Whether the job is recurring |
 | interval_seconds | Recurring execution interval |
 | status | Current job status |
 | max_retries | Maximum allowed retries |
 | retry_count | Current retry count |
+| active_execution_id | Current execution ownership token; NULL when inactive |
 
 ### `job_execution`
 
@@ -177,9 +193,9 @@ Stores the execution history of individual jobs.
 |--------|-------------|
 | id | Unique execution identifier |
 | job_id | Foreign key referencing the job |
-| worker_id | Worker responsible for the execution |
-| started_at | Execution start time |
-| finished_at | Execution finish time |
+| worker_id | Worker responsible for the execution (nullable for legacy records) |
+| started_at | Execution start time in UTC |
+| finished_at | Completion, failure, timeout, or abandonment recording time in UTC |
 | status | Execution status |
 
 The foreign key uses `ON DELETE CASCADE` to ensure execution
@@ -218,7 +234,9 @@ workers
 ```
 
 A job can have multiple execution records, particularly when
-it is recurring or retried.
+it is recurring or retried. The active execution ID on the
+job acts as an application-managed ownership token. Worker
+identifiers associate execution history with registered workers.
 
 ## Job Lifecycle
 
@@ -231,6 +249,18 @@ The system supports the following job statuses:
 | COMPLETED | Successfully completed |
 | FAILED | Failed after exhausting retries |
 | PAUSED | Temporarily disabled |
+
+### Execution Statuses
+
+Each execution attempt is tracked separately from the parent job.
+
+| Status | Description |
+|--------|-------------|
+| RUNNING | Execution attempt is in progress |
+| SUCCESS | Task completed successfully |
+| FAILED | Task raised an error or exited unsuccessfully |
+| TIMEOUT | Task subprocess exceeded its execution timeout |
+| ABANDONED | Interrupted execution was recovered after worker unavailability |
 
 ### One-Time Job Execution
 
@@ -248,7 +278,7 @@ RUNNING
     |
     +-------> COMPLETED
     |
-    +-------> Failure
+    +-------> Failure / Timeout / Abandonment
                   |
                   +-------> Retry Available
                   |              |
@@ -280,7 +310,7 @@ Calculate Next Run Time
 ```
 
 After successful execution, recurring jobs are scheduled again
-according to their configured interval.
+using the completion time plus their configured interval.
 
 ## Concurrency Control
 
@@ -296,8 +326,11 @@ When multiple workers attempt to claim scheduled jobs:
 2. Other workers skip the locked job.
 3. The selected job is marked as `RUNNING`.
 4. An execution record is created.
-5. Both changes are committed in a single database transaction.
-6. The worker executes the task.
+5. Its ID is assigned as the job's active execution ownership token.
+6. All three changes are committed in a single database transaction.
+7. The worker executes the task in a child process.
+8. The worker verifies ownership under a row lock before recording
+   the result and clearing the active execution token.
 
 This prevents multiple workers from simultaneously claiming
 the same scheduled job during normal operation.
@@ -307,7 +340,8 @@ to prevent concurrent updates or deletion of running jobs.
 
 ## Retry Mechanism
 
-Failed jobs can be automatically retried using exponential backoff.
+Failed, timed-out, and eligible abandoned job executions can be
+automatically retried using exponential backoff.
 
 The retry delay is calculated as:
 
@@ -324,8 +358,10 @@ For a base delay of five seconds:
 | 3 | 20 seconds |
 | 4 | 40 seconds |
 
-Once the maximum retry limit is reached, the job is marked
-as `FAILED`.
+The `max_retries` field specifies the maximum number of additional
+attempts after the initial execution. When a failed, timed-out, or
+abandoned attempt has no retries remaining, the job is marked
+as `FAILED`. A successful execution resets the retry count.
 
 ## Worker Monitoring
 
@@ -343,8 +379,70 @@ last heartbeat timestamp.
 Worker heartbeat timestamps are generated using the database clock.
 
 An offline status indicates that a worker is no longer responding.
-Automatic recovery of its unfinished jobs is planned for a future
-development phase.
+It does not conclusively prove a crash, since network failures can
+also interrupt heartbeats. Eligible interrupted jobs can now be
+detected and recovered automatically.
+
+## Crash Recovery and Fault Tolerance
+
+The scheduler automatically detects abandoned jobs by monitoring
+worker heartbeats and associated execution records.
+
+### Recovery Mechanism
+
+1. Detect running jobs with expired worker heartbeats, stopped workers,
+   or missing execution/worker information.
+2. Lock an eligible job and recheck its active execution token.
+3. Lock the associated execution and worker records, then verify again
+   that the worker has stopped or its heartbeat has expired.
+4. Record the interrupted execution as `ABANDONED`.
+5. Clear its active execution ownership token.
+6. Reschedule the job with exponential backoff if retries remain,
+   or mark it as `FAILED` otherwise.
+
+Recovery is checked before job claiming and uses transactional
+row-level locking to coordinate multiple recovery workers.
+Detected jobs with missing ownership or worker information remain
+flagged for manual inspection instead of being recovered automatically.
+
+### Job Ownership
+
+Each running job maintains an active execution ID that acts
+as an ownership token.
+
+Before finalizing a job, a worker verifies that the job is still
+running, the execution ID matches its active ownership token,
+the execution belongs to that worker, and the attempt is still
+running.
+
+This fencing mechanism prevents outdated workers from overwriting
+the database state of a recovered or reassigned job. It does not
+guarantee exactly-once execution of external task side effects.
+
+### Task Execution Timeouts
+
+Tasks execute in separate child processes using Python's
+subprocess module.
+
+Each task has a configurable timeout through `TASK_TIMEOUT`.
+The worker uses `subprocess.run()` to execute the registered task.
+If its timeout expires, the child process is terminated and the
+execution is recorded as `TIMEOUT`.
+
+Failed and timed-out tasks follow the configured retry policy.
+The worker remains available to process subsequent jobs.
+
+### UTC Timestamp Management
+
+- Timezone-aware job and execution timestamp columns
+- UTC PostgreSQL connection sessions
+- PostgreSQL clock used for job claiming, completion, retries, and recovery
+- Consistent scheduling across different worker time zones
+- Validation of timezone-aware API inputs using Pydantic
+
+The API accepts ISO 8601 timestamps with an explicit UTC offset
+or the UTC suffix `Z`. Inputs without timezone information are
+rejected.
 
 ## Project Structure
 
@@ -353,6 +451,8 @@ Distributed-Job-Scheduler/
 │
 ├── main.py
 ├── scheduler.py
+├── recovery.py
+├── task_runner.py
 ├── database.py
 ├── models.py
 ├── tasks.py
@@ -362,6 +462,9 @@ Distributed-Job-Scheduler/
 ├── .gitignore
 ├── README.md
 │
+├── tests/
+│   └── test_health.py
+│
 └── docs/
     ├── api.md
     └── architecture.jpg
@@ -370,7 +473,9 @@ Distributed-Job-Scheduler/
 | File | Purpose |
 |------|---------|
 | `main.py` | FastAPI application and REST endpoints |
-| `scheduler.py` | Worker execution and heartbeat management |
+| `scheduler.py` | Worker execution, ownership validation, heartbeat management, and timeouts |
+| `recovery.py` | Abandoned job detection and transactional recovery |
+| `task_runner.py` | Child-process execution of registered tasks |
 | `database.py` | Database connection and initialization |
 | `models.py` | SQLAlchemy database models |
 | `tasks.py` | Available task functions |
@@ -400,6 +505,7 @@ Distributed-Job-Scheduler/
 | GET | `/workers` | Retrieve workers and their statuses |
 | GET | `/scheduler/status` | Retrieve scheduler availability |
 | GET | `/health` | Check application and database health |
+| GET | `/recovery/abandoned-jobs` | Identify potentially abandoned running jobs |
 
 ### Other Endpoints
 
@@ -475,8 +581,17 @@ HEARTBEAT_INTERVAL=5
 WORKER_TIMEOUT=20
 ```
 
-The `TASK_TIMEOUT` setting is reserved for the planned task
-timeout implementation.
+| Variable | Description |
+|----------|-------------|
+| DATABASE_URL | PostgreSQL connection URL |
+| SCHEDULER_INTERVAL | Polling interval (seconds) |
+| RETRY_BASE_DELAY | Initial retry delay (seconds) |
+| TASK_TIMEOUT | Maximum subprocess wait time per task attempt (seconds) |
+| HEARTBEAT_INTERVAL | Worker heartbeat interval (seconds) |
+| WORKER_TIMEOUT | Heartbeat expiration threshold (seconds) |
+
+Set `WORKER_TIMEOUT` comfortably above `HEARTBEAT_INTERVAL`.
+Use a positive value for `TASK_TIMEOUT`.
 
 Never commit the actual `.env` file or database credentials
 to GitHub.
@@ -492,7 +607,17 @@ uvicorn main:app --reload
 The application automatically creates missing database tables
 during startup.
 
-Existing database schema changes require separate migrations.
+Existing database schema changes require separate migrations;
+`create_all()` does not alter existing tables.
+
+When upgrading an older installation, back up the database and
+apply the required schema changes before starting the updated
+API or workers. The Phase 3 changes include timezone-aware
+`jobs.run_at` and execution timestamp columns, as well as
+`jobs.active_execution_id`. Legacy naive timestamps must be
+converted using their original time zone rather than assumed UTC.
+Existing running jobs with exactly one active execution may require
+an ownership-token backfill.
 
 The API server will be available at:
 
@@ -545,7 +670,7 @@ http://127.0.0.1:8000/redoc
 ```json
 {
     "name": "generate_report",
-    "run_at": "2026-12-20T10:00:00",
+    "run_at": "2027-01-01T10:00:00Z",
     "recurring": false,
     "max_retries": 3
 }
@@ -558,7 +683,7 @@ http://127.0.0.1:8000/redoc
 ```json
 {
     "name": "generate_report",
-    "run_at": "2026-12-20T10:00:00",
+    "run_at": "2027-01-01T10:00:00Z",
     "recurring": true,
     "interval_seconds": 60,
     "max_retries": 3
@@ -567,9 +692,15 @@ http://127.0.0.1:8000/redoc
 
 Adjust the scheduled time according to your requirements.
 
-Job scheduling currently uses local-time-based timestamps.
-Workers and the database should use a consistent time zone
-until UTC scheduling is implemented.
+Use a timezone-aware timestamp such as
+`2027-01-01T10:00:00Z` (UTC), or an equivalent timestamp with an
+explicit offset such as `2027-01-01T15:30:00+05:30`.
+The two values describe the same instant.
+A timestamp without timezone information receives a 422
+validation response.
+
+Choose a future scheduled time for a delayed execution,
+or a past time for an immediately eligible job.
 
 ### Retrieve Execution History
 
@@ -584,13 +715,39 @@ Example response:
         {
             "id": 1,
             "worker_id": "DESKTOP-1234-worker-uuid",
-            "started_at": "2026-12-20T10:00:00",
-            "finished_at": "2026-12-20T10:00:01",
+            "started_at": "2027-01-01T10:00:00+00:00",
+            "finished_at": "2027-01-01T10:00:01+00:00",
             "status": "SUCCESS"
         }
     ]
 }
 ```
+
+### Detect Abandoned Jobs
+
+**GET /recovery/abandoned-jobs**
+
+Example response before recovery:
+
+```json
+{
+    "total_abandoned_jobs": 1,
+    "jobs": [
+        {
+            "job_id": 15,
+            "name": "generate_report",
+            "status": "RUNNING",
+            "execution_id": 10,
+            "worker_id": "DESKTOP-1234-worker-uuid",
+            "last_heartbeat": "2027-01-01T10:00:05+00:00",
+            "reason": "HEARTBEAT_EXPIRED"
+        }
+    ]
+}
+```
+
+This read-only endpoint reports potentially abandoned jobs.
+Eligible jobs are recovered automatically by workers.
 
 ### Monitor Scheduler Status
 
@@ -642,8 +799,15 @@ using Swagger UI, PostgreSQL, and multiple worker processes:
 - Periodic heartbeat updates
 - Graceful worker shutdown
 - Offline worker detection
+- Timezone-aware request validation and UTC execution timestamps
+- Abandoned job detection after a worker crash
+- Ownership-token assignment and stale completion rejection
+- Automatic recovery of eligible abandoned jobs
+- Task timeout enforcement and timeout-aware retries
 
-Automated unit and integration testing is planned.
+A basic health endpoint test is included in `tests/test_health.py`.
+Broader automated unit, integration, concurrency, and failure
+recovery testing is planned.
 
 ## Development Roadmap
 
@@ -666,17 +830,18 @@ Automated unit and integration testing is planned.
 
 ### Phase 3 — Crash Recovery and Task Timeouts
 
-- [ ] Standardized UTC timestamps
-- [ ] Abandoned job detection
-- [ ] Automatic job recovery
-- [ ] Job ownership and recovery safeguards
-- [ ] Task execution timeouts
-- [ ] Interrupted job retry handling
+- [x] Standardized UTC timestamps
+- [x] Abandoned job detection
+- [x] Automatic job recovery
+- [x] Job ownership and recovery safeguards
+- [x] Task execution timeouts
+- [x] Interrupted job retry handling
 
 ### Phase 4 — Job Priorities and Concurrency
 
 - [ ] Priority-based job scheduling
 - [ ] Concurrent task execution within workers
+- [ ] Configurable worker concurrency limits
 
 ### Phase 5 — Metrics and Monitoring
 
@@ -720,16 +885,24 @@ Automated unit and integration testing is planned.
 - Exponential backoff
 - Fault tolerance
 - Heartbeat-based monitoring
+- Crash recovery and fencing
+- Child-process isolation and timeout handling
+- Timezone-aware distributed scheduling
 - Graceful shutdown
 - Database referential integrity
 - Separation of concerns
 
 ## Current Limitations
 
-- Jobs abandoned by crashed workers are not automatically
-  recovered yet.
-- Task execution timeouts are not yet implemented.
-- Job scheduling timestamps have not yet been standardized to UTC.
+- External task side effects are not guaranteed to execute exactly once.
+  Tasks should be designed to be idempotent where possible.
+- A forcefully terminated worker may leave its child process
+  running; full process-tree cleanup is not guaranteed.
+- Recovery checks may be delayed while all workers are busy.
+- Jobs with missing execution or worker information require manual
+  inspection.
+- Each worker currently executes one task at a time.
+- Existing database schema changes require manual migrations.
 - Authentication and authorization are not currently implemented.
 - The system is intended for development and learning rather
   than production deployment.

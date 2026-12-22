@@ -5,8 +5,12 @@ class Job(base):
     __tablename__ = "jobs"
     
     id = Column(Integer, primary_key=True, index=True)
+    active_execution_id = Column(
+        Integer,
+        nullable=True
+    )
     name = Column(String(100), nullable=False)
-    run_at = Column(DateTime, nullable=False)
+    run_at = Column(DateTime(timezone=True), nullable=False)
     recurring = Column(Boolean, default=False)
     interval_seconds = Column(Integer, nullable=True)
     status = Column(String(20), default="SCHEDULED")
@@ -31,8 +35,8 @@ class JobExecution(base):
     
     worker_id = Column(String(160), nullable=True)
 
-    started_at = Column(DateTime, nullable=False)
-    finished_at = Column(DateTime)
+    started_at = Column(DateTime(timezone=True), nullable=False)
+    finished_at = Column(DateTime(timezone=True))
     status = Column(String(20), default="RUNNING")
 
 

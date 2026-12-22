@@ -16,6 +16,11 @@ TASK_TIMEOUT = int(
     os.getenv("TASK_TIMEOUT", 30)
 )
 
+if TASK_TIMEOUT <= 0:
+    raise ValueError(
+        "TASK_TIMEOUT must be greater than zero"
+    )
+
 HEARTBEAT_INTERVAL = int(
     os.getenv("HEARTBEAT_INTERVAL", 5)
 )

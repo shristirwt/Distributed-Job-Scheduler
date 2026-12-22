@@ -1,13 +1,17 @@
 import threading
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from database import SessionLocal
 from models import Job, JobExecution, Worker
 from tasks import JOB_FUNCTIONS
-from config import SCHEDULER_INTERVAL, RETRY_BASE_DELAY, HEARTBEAT_INTERVAL
+from config import SCHEDULER_INTERVAL, RETRY_BASE_DELAY, HEARTBEAT_INTERVAL, TASK_TIMEOUT
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import func, update
 from sqlalchemy.dialects.postgresql import insert
+from recovery import recover_abandoned_jobs
+import subprocess
+import sys
+from pathlib import Path
 import signal
 import os
 import socket
@@ -30,30 +34,75 @@ WORKER_ID = (
 
 scheduler_stop_event = threading.Event()
 
+class TaskTimeoutError(TimeoutError):
+    pass
 
-def execute_job(job):
-    logger.info(f"Executing job: {job.name}")
-    logger.info(f"Job id: {job.id}")
+def execute_job(job_id, job_name):
+
+    logger.info(f"Executing job: {job_name}")
+    logger.info(f"Job id: {job_id}")
     logger.info(f"Executing on worker: {WORKER_ID}")
-    
-    task_info = JOB_FUNCTIONS.get(job.name)
 
-    if task_info is None:
-        raise Exception(f"Unknown job: {job.name}")
+    if job_name not in JOB_FUNCTIONS:
+        raise Exception(f"Unknown job: {job_name}")
 
-    task = task_info["function"]
+    process_options = {}
 
-    task()
+    if os.name == "nt":
+        process_options["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+
+    else:
+        process_options["start_new_session"] = True
+
+    try:
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "task_runner",
+                job_name
+            ],
+            cwd=Path(__file__).resolve().parent,
+            timeout=TASK_TIMEOUT,
+            check=True,
+            **process_options
+        )
+
+    except subprocess.TimeoutExpired as e:
+
+        raise TaskTimeoutError(
+            f"Job {job_id} exceeded "
+            f"{TASK_TIMEOUT} seconds"
+        ) from e
+
+    except subprocess.CalledProcessError as e:
+
+        raise RuntimeError(
+            f"Job {job_id} failed with exit code "
+            f"{e.returncode}"
+        ) from e
+
+    logger.info(
+        f"Job {job_id} executed successfully!"
+    )
     
-    logger.info(f"Job {job.id} executed successfully!")
-    
+
+def database_now(db):
+    return db.query(func.clock_timestamp()).scalar()
 
 
 def claim_job(db):
+
     try:
+
+        now = database_now(db)
+
         job = db.query(Job).filter(
             Job.status == "SCHEDULED",
-            Job.run_at <= datetime.now()
+            Job.run_at <= now
         ).order_by(
             Job.run_at.asc(),
             Job.id.asc()
@@ -68,85 +117,188 @@ def claim_job(db):
         execution = JobExecution(
             job_id=job.id,
             worker_id=WORKER_ID,
-            started_at=datetime.now(),
+            started_at=now,
             status="RUNNING"
         )
 
         db.add(execution)
 
+        db.flush()
+
+        job.active_execution_id = execution.id
+
+        job_id = job.id
+        job_name = job.name
+        execution_id = execution.id
+
         db.commit()
 
-        return job, execution
+        return job_id, job_name, execution_id
 
     except Exception:
         db.rollback()
         raise
 
 
-def handle_success(db, job, execution):
-    execution.finished_at = datetime.now()
+def handle_success(db, job_id, execution_id):
+
+    result = get_owned_execution(
+        db, job_id, execution_id
+    )
+
+    if result is None:
+        return False
+
+    job, execution = result
+
+    now = database_now(db)
+
+    execution.finished_at = now
     execution.status = "SUCCESS"
 
     if job.recurring:
-        job.run_at = datetime.now() + timedelta(
+
+        job.run_at = now + timedelta(
             seconds=job.interval_seconds
         )
+
         job.status = "SCHEDULED"
+
     else:
         job.status = "COMPLETED"
 
     job.retry_count = 0
+    job.active_execution_id = None
+
     db.commit()
 
+    return True
+    
+    
+def get_owned_execution(db, job_id, execution_id):
 
-def handle_failure(db, job, execution, error):
+    job = db.query(Job).filter(
+        Job.id == job_id
+    ).populate_existing().with_for_update().first()
+
+    if (
+        job is None
+        or job.status != "RUNNING"
+        or job.active_execution_id != execution_id
+    ):
+        db.rollback()
+
+        logger.warning(
+            f"Stale execution rejected for job {job_id}"
+        )
+
+        return None
+
+    execution = db.query(JobExecution).filter(
+        JobExecution.id == execution_id,
+        JobExecution.job_id == job_id,
+        JobExecution.worker_id == WORKER_ID,
+        JobExecution.status == "RUNNING"
+    ).populate_existing().with_for_update().first()
+
+    if execution is None:
+
+        db.rollback()
+
+        logger.warning(
+            f"Worker ownership verification failed "
+            f"for job {job_id}"
+        )
+
+        return None
+
+    return job, execution
+
+
+def handle_failure(db, job_id, execution_id, error):
+
+    result = get_owned_execution(
+        db, job_id, execution_id
+    )
+
+    if result is None:
+        return False
+
+    job, execution = result
+
     logger.error(f"Job {job.id} failed: {error}")
 
-    execution.finished_at = datetime.now()
-    execution.status = "FAILED"
+    now = database_now(db)
+
+    execution.finished_at = now
+    if isinstance(error, TaskTimeoutError):
+        execution.status = "TIMEOUT"
+
+    else:
+        execution.status = "FAILED"
 
     if job.retry_count < job.max_retries:
+
         job.retry_count += 1
 
-        delay = RETRY_BASE_DELAY * (2 ** (job.retry_count - 1))
+        delay = RETRY_BASE_DELAY * (
+            2 ** (job.retry_count - 1)
+        )
 
-        job.run_at = datetime.now() + timedelta(seconds=delay)
+        job.run_at = now + timedelta(seconds=delay)
         job.status = "SCHEDULED"
 
         logger.warning(
-            f"Retrying job {job.id} "
-            f"({job.retry_count}/{job.max_retries}) "
-            f"after {delay} seconds"
+            f"Retrying job {job.id} after {delay} seconds"
         )
 
     else:
+
         job.status = "FAILED"
-        logger.error(f"Job {job.id} permanently failed")
+
+        logger.error(
+            f"Job {job.id} permanently failed"
+        )
+
+    job.active_execution_id = None
 
     db.commit()
+
+    return True
     
     
 def check_jobs():
+
     db = SessionLocal()
 
     try:
+
         while not scheduler_stop_event.is_set():
+
+            recover_abandoned_jobs()
 
             result = claim_job(db)
 
             if result is None:
                 break
 
-            job, execution = result
+            job_id, job_name, execution_id = result
 
             try:
-                execute_job(job)
+
+                execute_job(job_id, job_name)
 
             except Exception as e:
-                handle_failure(db, job, execution, e)
+
+                handle_failure(
+                    db, job_id, execution_id, e
+                )
 
             else:
-                handle_success(db, job, execution)
+
+                handle_success(
+                    db, job_id, execution_id
+                )
 
     finally:
         db.close()

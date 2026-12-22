@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Depends, HTTPException, status
 from contextlib import asynccontextmanager
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, model_validator, AwareDatetime
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import text, func
@@ -9,6 +9,7 @@ from models import Job as JobModel, JobExecution, Worker
 from tasks import JOB_FUNCTIONS
 import logging
 from config import WORKER_TIMEOUT
+from recovery import find_abandoned_jobs
 
 
 logger = logging.getLogger("main")
@@ -157,7 +158,7 @@ async def get_tasks():
 
 class Job(BaseModel):
     name: str
-    run_at: datetime
+    run_at: AwareDatetime
     recurring: bool = False
     interval_seconds: int | None = None
     max_retries: int = 0
@@ -178,7 +179,7 @@ class Job(BaseModel):
     
 class JobUpdate(BaseModel):
     name: str
-    run_at: datetime 
+    run_at: AwareDatetime 
     recurring: bool = False
     interval_seconds: int | None = None 
     max_retries: int = 0
@@ -481,4 +482,17 @@ def get_workers(db: Session = Depends(get_db)):
         ),
 
         "workers": workers
+    }
+    
+    
+@app.get("/recovery/abandoned-jobs")
+def get_abandoned_jobs(
+    db: Session = Depends(get_db)
+):
+
+    abandoned_jobs = find_abandoned_jobs(db)
+
+    return {
+        "total_abandoned_jobs": len(abandoned_jobs),
+        "jobs": abandoned_jobs
     }
