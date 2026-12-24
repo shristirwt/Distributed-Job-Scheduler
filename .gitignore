@@ -40,3 +40,6 @@ dist/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Generated reports
+reports/

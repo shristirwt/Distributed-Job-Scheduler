@@ -16,6 +16,7 @@ import signal
 import os
 import socket
 import uuid
+import time
 
 
 logging.basicConfig(
@@ -36,6 +37,9 @@ scheduler_stop_event = threading.Event()
 
 class TaskTimeoutError(TimeoutError):
     pass
+
+FINALIZATION_MAX_ATTEMPTS = 3
+FINALIZATION_RETRY_DELAY = 2
 
 def execute_job(job_id, job_name):
 
@@ -131,7 +135,20 @@ def claim_job(db):
         job_name = job.name
         execution_id = execution.id
 
-        db.commit()
+        try:
+
+            db.commit()
+
+        except SQLAlchemyError:
+
+            logger.exception(
+                "Job claim commit failed. "
+                "Stopping worker to allow safe recovery."
+            )
+
+            scheduler_stop_event.set()
+
+            raise
 
         return job_id, job_name, execution_id
 
@@ -267,41 +284,94 @@ def handle_failure(db, job_id, execution_id, error):
     return True
     
     
+def finalize_job(job_id, execution_id, error=None):
+
+    for attempt in range(
+        1, FINALIZATION_MAX_ATTEMPTS + 1
+    ):
+
+        try:
+
+            with SessionLocal() as db:
+
+                if error is None:
+
+                    return handle_success(
+                        db,
+                        job_id,
+                        execution_id
+                    )
+
+                return handle_failure(
+                    db,
+                    job_id,
+                    execution_id,
+                    error
+                )
+
+        except SQLAlchemyError:
+
+            logger.exception(
+                f"Finalization attempt {attempt} failed "
+                f"for job {job_id}"
+            )
+
+            if attempt < FINALIZATION_MAX_ATTEMPTS:
+
+                time.sleep(FINALIZATION_RETRY_DELAY)
+
+        except Exception:
+
+            logger.exception(
+                f"Unexpected finalization error "
+                f"for job {job_id}"
+            )
+
+            break
+
+    logger.critical(
+        f"Unable to finalize job {job_id}. "
+        "Stopping worker to allow crash recovery."
+    )
+
+    scheduler_stop_event.set()
+
+    return False
+
+    
 def check_jobs():
 
-    db = SessionLocal()
+    while not scheduler_stop_event.is_set():
 
-    try:
+        recover_abandoned_jobs()
 
-        while not scheduler_stop_event.is_set():
-
-            recover_abandoned_jobs()
+        with SessionLocal() as db:
 
             result = claim_job(db)
 
-            if result is None:
-                break
+        if result is None:
+            break
 
-            job_id, job_name, execution_id = result
+        job_id, job_name, execution_id = result
 
-            try:
+        try:
 
-                execute_job(job_id, job_name)
+            execute_job(job_id, job_name)
 
-            except Exception as e:
+        except Exception as e:
 
-                handle_failure(
-                    db, job_id, execution_id, e
-                )
+            finalize_job(
+                job_id,
+                execution_id,
+                error=e
+            )
 
-            else:
+        else:
 
-                handle_success(
-                    db, job_id, execution_id
-                )
-
-    finally:
-        db.close()
+            finalize_job(
+                job_id,
+                execution_id
+            )
 
 
 def record_heartbeat():
