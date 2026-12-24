@@ -4,12 +4,12 @@ from pydantic import BaseModel, model_validator, AwareDatetime, Field
 from datetime import timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import text, func
-from database import SessionLocal, init_db
-from models import Job as JobModel, JobExecution, Worker
-from tasks import JOB_FUNCTIONS
+from app.database import SessionLocal, init_db
+from app.models import Job as JobModel, JobExecution, Worker
+from app.config import WORKER_TIMEOUT
+from worker.tasks import JOB_FUNCTIONS
+from worker.recovery import find_abandoned_jobs
 import logging
-from config import WORKER_TIMEOUT
-from recovery import find_abandoned_jobs
 
 
 logger = logging.getLogger("main")

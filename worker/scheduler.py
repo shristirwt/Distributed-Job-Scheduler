@@ -1,14 +1,19 @@
 import threading
 import logging
 from datetime import timedelta
-from database import SessionLocal
-from models import Job, JobExecution, Worker
-from tasks import JOB_FUNCTIONS
-from config import SCHEDULER_INTERVAL, RETRY_BASE_DELAY, HEARTBEAT_INTERVAL, TASK_TIMEOUT
+from app.database import SessionLocal
+from app.models import Job, JobExecution, Worker
+from worker.tasks import JOB_FUNCTIONS
+from app.config import (
+    SCHEDULER_INTERVAL,
+    RETRY_BASE_DELAY,
+    HEARTBEAT_INTERVAL,
+    TASK_TIMEOUT
+)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import func, update
 from sqlalchemy.dialects.postgresql import insert
-from recovery import recover_abandoned_jobs
+from worker.recovery import recover_abandoned_jobs
 import subprocess
 import sys
 from pathlib import Path
@@ -66,10 +71,10 @@ def execute_job(job_id, job_name):
             [
                 sys.executable,
                 "-m",
-                "task_runner",
+                "worker.task_runner",
                 job_name
             ],
-            cwd=Path(__file__).resolve().parent,
+            cwd=Path(__file__).resolve().parent.parent,
             timeout=TASK_TIMEOUT,
             check=True,
             **process_options

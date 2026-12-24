@@ -51,7 +51,7 @@ The API and workers run as separate processes:
 - **API:** Accepts requests, validates job configurations, and exposes job and worker information.
 - **PostgreSQL:** Stores scheduled jobs, execution history, worker identities, and heartbeats.
 - **Workers:** Independently claim due jobs, execute tasks, record outcomes, and recover eligible abandoned executions.
-- **Task runner:** Looks up the registered task and runs it in a child process.
+- **Task runner:** The scheduler launches `python -m worker.task_runner <task_name>` from the project root to execute the registered task in a child process.
 
 Each worker executes one task at a time. Multiple workers provide concurrent execution without requiring a central scheduler process.
 
@@ -100,7 +100,7 @@ If a registered worker stops or its heartbeat expires, another worker can recove
 
 The active execution ID acts as an ownership token. A worker cannot finalize an execution that is no longer the job's active attempt. Temporary database errors during finalization are retried using fresh sessions; if finalization cannot be safely completed, the worker stops so recovery can handle the job.
 
-The system supports retry-based, at-least-once-style execution, not exactly-once external side effects. Tasks should be designed to be idempotent where necessary.
+The system uses retry-based execution. A task may execute more than once, and retries can be exhausted; exactly-once execution is not guaranteed. Tasks should be designed to be idempotent where necessary.
 
 ## Database Design
 
@@ -124,16 +124,20 @@ Scheduling and execution timestamps are timezone-aware and handled in UTC.
 
 ```text
 Distributed-Job-Scheduler/
-├── main.py                 # FastAPI routes and application lifecycle
-├── scheduler.py            # Job claiming, execution, retries, heartbeats
-├── recovery.py             # Abandoned job detection and recovery
-├── task_runner.py          # Child-process task entry point
-├── tasks.py                # Registered tasks and CSV report generation
-├── database.py             # Database connection and session management
-├── models.py               # SQLAlchemy database models
-├── config.py               # Environment-based configuration
+├── app/
+│   ├── __init__.py
+│   ├── main.py             # FastAPI routes and application lifecycle
+│   ├── config.py           # Environment-based configuration
+│   ├── database.py         # Database connection and session management
+│   └── models.py           # SQLAlchemy database models
+├── worker/
+│   ├── __init__.py
+│   ├── scheduler.py        # Job claiming, execution, retries, heartbeats
+│   ├── recovery.py         # Abandoned job detection and recovery
+│   ├── task_runner.py      # Child-process task entry point
+│   └── tasks.py            # Registered tasks and CSV report generation
 ├── tests/
-│   ├── conftest.py         # Test database and fixtures
+│   ├── conftest.py        # Test database and fixtures
 │   ├── test_health.py
 │   ├── test_api.py
 │   ├── test_scheduler.py
@@ -144,6 +148,13 @@ Distributed-Job-Scheduler/
 ├── requirements.txt
 └── README.md
 ```
+
+- `app/`: API, database models, database sessions, and configuration.
+- `worker/`: Independent scheduler processes, task execution, and crash recovery.
+- `tests/`: Automated API, scheduler, concurrency, and recovery tests.
+- `docs/`: Additional project documentation.
+
+The local `.env`, `venv/`, and generated `reports/` are excluded from version control.
 
 ## API Endpoints
 
@@ -232,8 +243,10 @@ Use positive timing values and keep `WORKER_TIMEOUT` comfortably above `HEARTBEA
 
 ### 4. Start the API server
 
+From the project root, with the virtual environment activated, run:
+
 ```powershell
-uvicorn main:app --reload
+uvicorn app.main:app --reload
 ```
 
 Missing database tables are created during API startup. For an existing database with an older schema, apply the necessary schema changes first; automatic table creation does not migrate existing tables.
@@ -243,7 +256,7 @@ Missing database tables are created during API startup. For an existing database
 Open a separate terminal in the project directory, activate the virtual environment, and run:
 
 ```powershell
-python scheduler.py
+python -m worker.scheduler
 ```
 
 Repeat this command in another terminal to start a second independent worker. Keep the API and worker terminals running during the demonstration.
@@ -315,13 +328,13 @@ The test fixtures reset the test tables between tests and must not be pointed at
 
 | Test area | Coverage |
 |---|---|
-| API and health checks | Job management, pagination, validation, registered tasks |
-| Scheduler | Claiming due jobs, successful execution, recurrence, retries, timeouts, finalization retry |
-| Distributed execution and recovery | Concurrent claims, locked-row handling, heartbeat-based recovery, retry exhaustion, stale execution protection |
+| API and health checks (10 tests) | Job management, pagination, input and task name validation, health checks |
+| Scheduler (6 tests) | Claiming due jobs, successful execution and CSV generation, recurrence, retries, timeouts, finalization retry |
+| Distributed execution and recovery (5 tests) | Concurrent claims, locked-row handling, heartbeat-based recovery, retry exhaustion, stale execution protection |
 
-**Latest local test milestone: 21 tests passed.**
+**Latest local test result: 21 tests passed after the package restructuring.**
 
-Manual testing also included multiple simultaneous workers, execution history, and abandoned job detection and recovery.
+Manual testing also included multiple simultaneous workers, execution history, abandoned job detection and recovery, and successful worker execution using the new package structure.
 
 ## Current Scope and Limitations
 

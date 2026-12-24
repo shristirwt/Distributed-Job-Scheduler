@@ -1,5 +1,4 @@
 import logging
-import time
 import csv
 import os
 import uuid
@@ -10,8 +9,8 @@ logger = logging.getLogger("tasks")
 
 def generate_report():
 
-    from database import SessionLocal
-    from models import Job
+    from app.database import SessionLocal
+    from app.models import Job
     from sqlalchemy import func
 
     logger.info("Generating job statistics report...")

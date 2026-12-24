@@ -1,6 +1,6 @@
 import sys
 import logging
-from tasks import JOB_FUNCTIONS
+from worker.tasks import JOB_FUNCTIONS
 
 
 logging.basicConfig(

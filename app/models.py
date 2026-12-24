@@ -1,5 +1,5 @@
 from sqlalchemy import DateTime, Boolean, Integer, Column, String, ForeignKey, func
-from database import base
+from app.database import base
 
 class Job(base):
     __tablename__ = "jobs"

@@ -1,10 +1,9 @@
 from datetime import timedelta
 from sqlalchemy import and_, or_, func
-from models import Job, JobExecution, Worker
-from config import WORKER_TIMEOUT
+from app.models import Job, JobExecution, Worker
+from app.database import SessionLocal
+from app.config import WORKER_TIMEOUT, RETRY_BASE_DELAY
 import logging
-from database import SessionLocal
-from config import RETRY_BASE_DELAY
 
 logger = logging.getLogger("recovery")
 

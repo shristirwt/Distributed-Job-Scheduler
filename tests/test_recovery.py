@@ -2,12 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from datetime import timedelta
 
-import scheduler
-import recovery
+import worker.scheduler as scheduler
+import worker.recovery as recovery
 
-from database import SessionLocal
-from models import Job, JobExecution, Worker
-from config import WORKER_TIMEOUT
+from app.database import SessionLocal
+from app.models import Job, JobExecution, Worker
+from app.config import WORKER_TIMEOUT
 
 
 def create_due_job(max_retries=0):

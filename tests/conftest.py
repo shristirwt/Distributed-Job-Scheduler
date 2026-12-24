@@ -22,8 +22,8 @@ if make_url(TEST_DATABASE_URL).database != "job_scheduler_pytest":
 
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 
-from database import engine, init_db
-from main import app
+from app.database import engine, init_db
+from app.main import app
 
 
 @pytest.fixture(scope="session", autouse=True)
